@@ -31,6 +31,14 @@ After the pipeline, its many small groups are joined into people:
     browser version's does): a family whose speech is BACKGROUND_DB or more
     quieter than the main talker's is background (a TV, a call in another
     room), given back as time spans, not as a speaker.
+  * min_share (only with no number of speakers given): a family with less
+    than MIN_SHARE of the speech goes into the family it sounds most like.
+    On a long recording the rules above still let through dozens of
+    fragments of the real people (each held the floor once for a second or
+    two, and none quite sounds like a family): a 100-minute call of three
+    people came out as 65 speakers, all but three under 2.5% of the speech.
+    Of the six recordings above, the only family it removes is 2% of a
+    two-person call.
   * with a number of speakers given: the family who talks least goes into
     whoever they sound most like, until that many are left.
   * join turns across gaps <= 0.3 s, and number speakers by talk time.
@@ -60,6 +68,7 @@ MIN_EMBED_SAMPLES = 400                      # WeSpeaker's minimum input
 # joining groups into people (see the top)
 MIN_TURN = 0.8
 FAMILY_MERGE = 0.45
+MIN_SHARE = 0.03                             # of the speech (background left out), to count as a speaker
 JOIN_GAP = 0.3
 # background: this much quieter than the main talker (90th-percentile level
 # of each turn, median over the family's turns), on a LEVELS_PER_S grid
@@ -512,6 +521,27 @@ def _fold(turns, vec, n: int):
     return [(a, b, resolve(k)) for a, b, k in turns]
 
 
+def _fold_small(turns, vec):
+    """Each family with less than MIN_SHARE of the talk goes into the family,
+    of those with at least that much, it sounds most like (vec: talk-weighted
+    voiceprints); the one who talks most when it has no voiceprint."""
+    talk: dict[int, float] = {}
+    for a, b, k in turns:
+        talk[k] = talk.get(k, 0.0) + b - a
+    total = sum(talk.values())
+    big = [k for k in sorted(talk) if talk[k] >= MIN_SHARE * total]
+    if not big or len(big) == len(talk):
+        return turns
+    into = {}
+    for k in sorted(talk):
+        if k in big:
+            continue
+        cands = [o for o in big if vec.get(o) is not None and vec.get(k) is not None]
+        into[k] = (max(cands, key=lambda o: _cosine(vec[k], vec[o])) if cands
+                   else max(big, key=talk.get))
+    return [(a, b, into.get(k, k)) for a, b, k in turns]
+
+
 def group(prep: dict | None, num_speakers: int | None = None) -> tuple[list[Turn], list[tuple[float, float]]]:
     """Speaker turns from prepare()'s output, largest talker first (speaker
     0), and the background's time spans (empty unless prep has "level").
@@ -538,6 +568,8 @@ def group(prep: dict | None, num_speakers: int | None = None) -> tuple[list[Turn
     bg = _background(turns, prep.get("level"))
     back = [(a, b) for a, b, f in turns if f in bg]
     turns = [t for t in turns if t[2] not in bg]
+    if not num_speakers:
+        turns = _fold_small(turns, vec)
     found = len({k for *_, k in turns})
     if num_speakers and found > num_speakers:
         turns = _fold(turns, vec, num_speakers)

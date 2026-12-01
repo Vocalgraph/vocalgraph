@@ -35,6 +35,7 @@ export const THRESHOLD = 0.7045654963945799;
 export const MIN_CLUSTER_SIZE = 1;
 export const MIN_EMBED_SAMPLES = 400;
 export const MIN_TURN = 0.8, FAMILY_MERGE = 0.45;
+export const MIN_SHARE = 0.03;          // of the speech (background left out), to count as a speaker
 // background: this much quieter than the main talker, on a LEVELS_PER_S grid (speakers.py)
 export const BACKGROUND_DB = 10.0, LEVELS_PER_S = 10, BACKGROUND_MIN_TURN = 0.3;
 export const JOIN_GAP = 0.3;
@@ -630,6 +631,27 @@ function fold(turns, vec0, n) {
   return turns.map(([a, b, k]) => [a, b, resolve(k)]);
 }
 
+/**
+ * Each family with less than MIN_SHARE of the talk goes into the family, of
+ * those with at least that much, it sounds most like (speakers._fold_small).
+ */
+function foldSmall(turns, vec) {
+  const talk = new Map();
+  for (const [a, b, k] of turns) talk.set(k, (talk.has(k) ? talk.get(k) : 0.0) + b - a);
+  let total = 0;
+  for (const v of talk.values()) total += v;
+  const names = [...talk.keys()].sort((a, b) => a - b);
+  const big = names.filter((k) => talk.get(k) >= MIN_SHARE * total);
+  if (!big.length || big.length === names.length) return turns;
+  const into = new Map();
+  for (const k of names) {
+    if (big.includes(k)) continue;
+    const cands = big.filter((o) => vec.get(o) && vec.get(k));
+    into.set(k, cands.length ? maxBy(cands, (o) => cosine64(vec.get(k), vec.get(o))) : maxBy(big, (o) => talk.get(o)));
+  }
+  return turns.map(([a, b, k]) => [a, b, into.has(k) ? into.get(k) : k]);
+}
+
 function shapeOf(prep) {
   return prep.chunks || prep.binary.length / (NUM_FRAMES * LOCAL);
 }
@@ -670,6 +692,7 @@ export function group(prep, numSpeakers = null) {
   const bg = background(fams.turns, prep.level);
   let back = fams.turns.filter((t) => bg.has(t[2])).map(([a, b]) => [a, b]);
   let turns = fams.turns.filter((t) => !bg.has(t[2]));
+  if (!numSpeakers) turns = foldSmall(turns, fams.vec);
   const found = new Set(turns.map((t) => t[2])).size;
   if (numSpeakers && found > numSpeakers) turns = fold(turns, fams.vec, numSpeakers);
   else if (numSpeakers && found < numSpeakers) {
