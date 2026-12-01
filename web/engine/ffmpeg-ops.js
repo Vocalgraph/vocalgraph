@@ -4,7 +4,8 @@
 import { loadFFmpeg } from '../ffmpeg/ffmpeg.js';
 
 const RATE = 16000;
-const BATCH = 100;                              // segments per filter graph, as core.py
+const LEAD_IN = 0.1;                            // s decoded before each cut and dropped (render)
+const INPUTS = 10;                              // inputs per FFmpeg run in render
 const CODECS = { mp3: ['-c:a', 'libmp3lame'], m4a: ['-c:a', 'aac', '-movflags', '+faststart'] };
 const MIME = { mp3: 'audio/mpeg', m4a: 'audio/mp4', flac: 'audio/flac', mka: 'audio/x-matroska' };
 
@@ -37,28 +38,55 @@ export async function streams(blob, name) {
 
 // core.render: cut `segs` (source seconds) from audio stream `stream` and join
 // them into an mp3 or m4a. Returns {blob, duration}.
+//
+// Unlike core.py (one input and an atrim per segment, which decodes the whole
+// recording once per batch), each segment is an input of its own that seeks
+// to just before it, so only the segments get decoded. One speaker's clip of
+// a 100-minute recording took 2 minutes that way in Node, and in a tab, where
+// it can also wait behind other FFmpeg work, it ran past the service worker's
+// 10-minute limit. Seeking puts each cut on the same sample as atrim. The
+// decoder starts LEAD_IN early and that much is trimmed off, because its first
+// AAC frame after a seek has no previous frame to overlap with and comes out
+// wrong (up to a quarter of full scale). What still differs from a decode from the
+// start is AAC's noise substitution, which draws different noise after a seek.
+// FFmpeg starts about three threads per input, so a run takes at most INPUTS
+// of them: cuts in runs of INPUTS, then the parts joined INPUTS at a time.
 export async function render(blob, name, segs, { fmt = 'mp3', stream = 0, bitrate = '192k', progress = null } = {}) {
-  const f = await ff(), n = inName(name), data = await bytes(blob), parts = {};
-  const batches = [];
-  for (let i = 0; i < segs.length; i += BATCH) batches.push(segs.slice(i, i + BATCH));
-  for (const [bi, batch] of batches.entries()) {
-    progress?.(bi / Math.max(1, batches.length));
-    const chain = batch.map(([a, b], j) => `[0:a:${stream}]atrim=start=${a.toFixed(6)}:end=${b.toFixed(6)},asetpts=N/SR/TB[s${j}]`);
-    chain.push(`${batch.map((_, j) => `[s${j}]`).join('')}concat=n=${batch.length}:v=0:a=1[out]`);
-    const part = `part${bi}.flac`;
-    const r = await f.run(['-v', 'error', '-y', '-i', n, '-filter_complex', chain.join(';'), '-map', '[out]', part],
+  const f = await ff(), n = inName(name), data = await bytes(blob);
+  const groups = (xs) => { const g = []; for (let i = 0; i < xs.length; i += INPUTS) g.push(xs.slice(i, i + INPUTS)); return g; };
+  const runs = groups(segs);
+  let parts = [], id = 0;
+  for (const [ri, run] of runs.entries()) {
+    progress?.(ri / Math.max(1, runs.length));
+    const ins = [], chain = [];
+    run.forEach(([a, b], j) => {
+      const from = Math.max(0, a - LEAD_IN);
+      ins.push('-ss', from.toFixed(6), '-t', Math.max(0, b - from).toFixed(6), '-i', n);
+      chain.push(`[${j}:a:${stream}]atrim=start=${(a - from).toFixed(6)},asetpts=N/SR/TB[s${j}]`);
+    });
+    chain.push(`${run.map((_, j) => `[s${j}]`).join('')}concat=n=${run.length}:v=0:a=1[out]`);
+    const part = `part${id++}.flac`;
+    const r = await f.run(['-v', 'error', '-y', ...ins, '-filter_complex', chain.join(';'), '-map', '[out]', part],
                           { inputs: { [n]: data }, outputs: [part] });
     if (r.code !== 0 || !r.files[part]) fail('Cutting failed', r);
-    parts[part] = r.files[part];
+    parts.push([part, r.files[part]]);
   }
   // Joined with the concat *filter* (the concat demuxer drops audio between FLAC parts).
-  const names = Object.keys(parts), out = `out.${fmt}`;
-  const r = await f.run(['-v', 'error', '-y', ...names.flatMap(p => ['-i', p]), '-filter_complex',
-    `${names.map((_, i) => `[${i}:a]`).join('')}concat=n=${names.length}:v=0:a=1[out]`, '-map', '[out]',
-    ...CODECS[fmt], '-b:a', bitrate, out], { inputs: parts, outputs: [out] });
-  if (r.code !== 0 || !r.files[out]) fail('Encoding failed', r);
+  const join = async (group, out, codec) => {
+    const r = await f.run(['-v', 'error', '-y', ...group.flatMap(([p]) => ['-i', p]), '-filter_complex',
+      `${group.map((_, i) => `[${i}:a]`).join('')}concat=n=${group.length}:v=0:a=1[out]`, '-map', '[out]', ...codec, out],
+      { inputs: Object.fromEntries(group), outputs: [out] });
+    if (r.code !== 0 || !r.files[out]) fail(codec.length ? 'Encoding failed' : 'Joining failed', r);
+    return [out, r.files[out]];
+  };
+  while (parts.length > INPUTS) {
+    const next = [];
+    for (const group of groups(parts)) next.push(group.length === 1 ? group[0] : await join(group, `part${id++}.flac`, []));
+    parts = next;
+  }
+  const [out, encoded] = await join(parts, `out.${fmt}`, [...CODECS[fmt], '-b:a', bitrate]);
   progress?.(1);
-  const result = new Blob([r.files[out]], { type: MIME[fmt] });
+  const result = new Blob([encoded], { type: MIME[fmt] });
   return { blob: result, duration: (await decode(result, out)).length / RATE };
 }
 
